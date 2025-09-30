@@ -2,13 +2,26 @@
 /**
  * Plugin Name: Elettrica Bike Customizations
  * Description: Personalizzazione sito elettrica-bike.it
- * Version: 1.7.7
+ * Version: 1.7.9
  * Author: Julio Cesar Plascencia
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
     exit; // Exit if accessed directly
 }
+
+// Aggiungi nel functions.php o in un plugin custom
+function redirect_if_logged_in_shortcode($atts) {
+    if (is_user_logged_in()) {
+        // Invece di redirect diretto, usa JavaScript per il redirect
+        $redirect_url = get_permalink(get_option('woocommerce_myaccount_page_id'));
+        return '<script type="text/javascript">window.location.href = "' . esc_url($redirect_url) . '";</script>';
+    }
+    // Se non è loggato, mostra pure il contenuto della pagina
+    return '';
+}
+add_shortcode('redirect_if_logged_in', 'redirect_if_logged_in_shortcode');
+
 
 // Registrazione: mostra solo "Azienda ( Fattura )" per billing_wcexd_invoice_type
 add_filter( 'woocommerce_form_field', function( $field, $key, $args, $value ) {
