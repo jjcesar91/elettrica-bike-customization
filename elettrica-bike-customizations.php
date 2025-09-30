@@ -2,13 +2,37 @@
 /**
  * Plugin Name: Elettrica Bike Customizations
  * Description: Personalizzazione sito elettrica-bike.it
- * Version: 1.7.4
+ * Version: 1.7.7
  * Author: Julio Cesar Plascencia
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
     exit; // Exit if accessed directly
 }
+
+// Registrazione: mostra solo "Azienda ( Fattura )" per billing_wcexd_invoice_type
+add_filter( 'woocommerce_form_field', function( $field, $key, $args, $value ) {
+    if ( $key === 'billing_wcexd_invoice_type'
+         && function_exists('is_account_page') && is_account_page()
+         && ! is_user_logged_in() ) {
+
+        // Rimuovi le option indesiderate
+        $field = preg_replace('#<option[^>]*value=("|\')private\1[^>]*>.*?</option>#i', '', $field);
+        $field = preg_replace('#<option[^>]*value=("|\')private-invoice\1[^>]*>.*?</option>#i', '', $field);
+
+        // Pre-seleziona company-invoice
+        $field = preg_replace('#(<option[^>]*value=("|\')company-invoice\2)([^>]*?)>#i', '$1 selected="selected">', $field, 1);
+    }
+    return $field;
+}, 10, 4);
+
+// Forza il valore di default lato WooCommerce (solo registrazione)
+add_filter( 'woocommerce_registration_default_value', function( $default, $key ) {
+    if ( $key === 'billing_wcexd_invoice_type' ) {
+        return 'company-invoice';
+    }
+    return $default;
+}, 10, 2 );
 
 // Force the checkbox to be checked
 add_filter( 'woocommerce_create_account_default_checked', '__return_true' );
