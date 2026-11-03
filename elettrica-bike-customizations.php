@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Elettrica Bike Customizations
  * Description: Personalizzazione sito elettrica-bike.it
- * Version: 1.7.9
+ * Version: 1.7.10
  * Author: Julio Cesar Plascencia
  */
 
@@ -27,7 +27,8 @@ add_shortcode('redirect_if_logged_in', 'redirect_if_logged_in_shortcode');
 add_filter( 'woocommerce_form_field', function( $field, $key, $args, $value ) {
     if ( $key === 'billing_wcexd_invoice_type'
          && function_exists('is_account_page') && is_account_page()
-         && ! is_user_logged_in() ) {
+         && ! is_user_logged_in()
+         && ! is_checkout() ) {
 
         // Rimuovi le option indesiderate
         $field = preg_replace('#<option[^>]*value=("|\')private\1[^>]*>.*?</option>#i', '', $field);
