@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Elettrica Bike Customizations
  * Description: Personalizzazione sito elettrica-bike.it
- * Version: 1.7.10
+ * Version: 1.7.11
  * Author: Julio Cesar Plascencia
  */
 
@@ -228,7 +228,12 @@ function refresh_cart_on_payment_method_change() {
         ?>
         <script type="text/javascript">
         jQuery(function($){
+            // Aggiorna solo se il metodo cambia davvero: PayPal Fastlane (solo ospiti)
+            // riseleziona il proprio gateway a ogni updated_checkout e causerebbe un loop infinito.
+            var lastMethod = null;
             $('form.checkout').on('change', 'input[name="payment_method"]', function(){
+                if (this.value === lastMethod) return;
+                lastMethod = this.value;
                 $('body').trigger('update_checkout');
             });
         });
