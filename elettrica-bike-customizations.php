@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Elettrica Bike Customizations
  * Description: Personalizzazione sito elettrica-bike.it
- * Version: 1.7.11
+ * Version: 1.7.12
  * Author: Julio Cesar Plascencia
  */
 
@@ -248,6 +248,24 @@ add_action('woocommerce_before_checkout_process', function() {
     }
 });
 
+// Pagina prodotto: stessa barra categorie delle pagine categoria, subito sotto l'header.
+// Usa la funzione del tema WoodMart, cosi' voci, icone e conteggi restano allineati.
+add_action( 'woodmart_after_header', function() {
+    if ( ! is_product() || ! function_exists( 'woodmart_product_categories_nav' ) || ! function_exists( 'woodmart_enqueue_inline_style' ) ) {
+        return;
+    }
 
+    foreach ( array( 'page-title', 'woo-shop-page-title', 'shop-title-categories', 'woo-categories-loop-nav-mobile-accordion', 'woo-categories-loop-nav-mobile-accordion-page-title' ) as $style ) {
+        woodmart_enqueue_inline_style( $style );
+    }
 
-?>
+    $classes = 'page-title-default title-size-' . woodmart_get_opt( 'page-title-size' ) . ' title-design-' . woodmart_get_opt( 'page-title-design' ) . ' color-scheme-' . woodmart_get_opt( 'page-title-color' ) . ' wd-nav-accordion-mb-on';
+    ?>
+    <div class="wd-page-title page-title <?php echo esc_attr( $classes ); ?>">
+        <div class="wd-page-title-bg wd-fill"></div>
+        <div class="container">
+            <?php woodmart_product_categories_nav(); ?>
+        </div>
+    </div>
+    <?php
+}, 20 );
