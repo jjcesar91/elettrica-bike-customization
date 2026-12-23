@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Elettrica Bike Customizations
  * Description: Personalizzazione sito elettrica-bike.it
- * Version: 1.7.12
+ * Version: 1.7.36
  * Author: Julio Cesar Plascencia
  */
 
@@ -269,3 +269,307 @@ add_action( 'woodmart_after_header', function() {
     </div>
     <?php
 }, 20 );
+
+// Immagini: nei tag <img>/<source> punta direttamente al file .webp generato accanto all'originale.
+// Cloudflare tiene in cache una sola versione per URL (ignora Accept), quindi la conversione
+// trasparente di SiteGround spesso non arriva al browser. Se manca il .webp resta l'originale.
+function ebc_webp_rewrite_html( $html ) {
+    if ( stripos( $html, '<html' ) === false ) {
+        return $html;
+    }
+
+    $basedir = wp_get_upload_dir()['basedir'];
+    $host    = preg_quote( wp_parse_url( home_url(), PHP_URL_HOST ), '~' );
+    $url_re  = '~(?:https?:)?//' . $host . '/wp-content/uploads/([^"\'\s,?#]+\.(?:png|jpe?g))(?=["\'\s,])~i';
+    $exists  = array();
+
+    $out = preg_replace_callback( '~<(?:img|source)\b[^>]*>~i', function( $tag ) use ( $basedir, $url_re, &$exists ) {
+        // Un <source type="image/png"> non puo' puntare a un webp.
+        if ( preg_match( '~\stype=["\']image/~i', $tag[0] ) ) {
+            return $tag[0];
+        }
+        $new = preg_replace_callback( $url_re, function( $m ) use ( $basedir, &$exists ) {
+            if ( ! isset( $exists[ $m[1] ] ) ) {
+                $exists[ $m[1] ] = strpos( $m[1], '..' ) === false && file_exists( $basedir . '/' . $m[1] . '.webp' );
+            }
+            return $exists[ $m[1] ] ? $m[0] . '.webp' : $m[0];
+        }, $tag[0] );
+        return $new === null ? $tag[0] : $new;
+    }, $html );
+
+    return $out === null ? $html : $out;
+}
+
+// Home: precarica l'immagine LCP, altrimenti il browser la scopre solo dopo circa 200 KB di HTML.
+function ebc_preload_lcp_image( $html ) {
+    if ( ! preg_match_all( '~<img\b[^>]*\bfetchpriority=["\']high["\'][^>]*>~i', $html, $imgs )
+        || ! preg_match( '~<head\b[^>]*>~i', $html, $head, PREG_OFFSET_CAPTURE ) ) {
+        return $html;
+    }
+    $links = '';
+    // WordPress marks only the banner as high priority, but the first category image is the page's LCP element.
+    $list = array( $imgs[0][0] );
+    if ( preg_match( '~wd-cat-image[^>]*>\s*(<img\b[^>]*>)~i', $html, $cat ) ) {
+        $list[] = $cat[1];
+    }
+    foreach ( $list as $img ) {
+        $links .= '<link rel="preload" as="image" fetchpriority="high"';
+        foreach ( array( 'src' => 'href', 'srcset' => 'imagesrcset', 'sizes' => 'imagesizes' ) as $attr => $name ) {
+            if ( preg_match( '~\s' . $attr . '=(["\'])(.*?)\1~i', $img, $m ) ) {
+                $links .= ' ' . $name . '="' . $m[2] . '"';
+            }
+        }
+        $links .= '>';
+    }
+    return substr_replace( $html, $links, $head[0][1] + strlen( $head[0][0] ), 0 );
+}
+
+add_action( 'template_redirect', function() {
+    if ( is_admin() || wp_doing_ajax() || is_feed() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+        return;
+    }
+    if ( is_front_page() ) {
+        ob_start( function( $html ) {
+            return ebc_preload_lcp_image( ebc_webp_rewrite_html( $html ) );
+        } );
+        return;
+    }
+    ob_start( 'ebc_webp_rewrite_html' );
+}, 1 );
+
+// Smart Slider: su mobile inizializza subito YouTube anche con la copertina (circa 2 MB di JS).
+// Qui su mobile l'iframe viene creato solo al tocco; desktop e video in autoplay restano invariati.
+add_action( 'wp_footer', function() {
+    ?>
+    <script>
+    if ( window._N2 ) {
+        _N2.r( "smartslider-frontend", function() {
+            if ( ! _N2.FrontendItemYouTube ) { return; }
+            var proto = _N2.FrontendItemYouTube.prototype, original = proto.whenLoaded;
+            proto.whenLoaded = function() {
+                var self = this, p = self.parameters, el = self.playerElement, done = false;
+                if ( ! n2const.isMobile || parseInt( p.autoplay, 10 ) === 1 || ! self.hasImage ) {
+                    return original.call( self );
+                }
+                function play( e ) {
+                    if ( done ) { return; }
+                    done = true;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    var frame = document.getElementById( self.playerId + "-frame" ), iframe = document.createElement( "iframe" );
+                    iframe.src = "https://www.youtube-" + "nocookie.com/embed/" + encodeURIComponent( p.youtubecode ) + "?autoplay=1&playsinline=1&rel=0&modestbranding=1";
+                    iframe.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+                    iframe.allowFullscreen = true;
+                    iframe.title = "Video";
+                    iframe.style.cssText = "position:absolute;top:0;left:0;width:100%;height:100%;border:0";
+                    frame.parentNode.replaceChild( iframe, frame );
+                    if ( self.cover ) { self.cover.remove(); }
+                }
+                el.addEventListener( "click", play );
+                el.addEventListener( "n2click", play );
+            };
+        } );
+    }
+    </script>
+    <?php
+}, 5 );
+
+// Render-blocking CSS, filtered at print time because these handles are enqueued late.
+add_filter( 'style_loader_tag', function( $tag, $handle ) {
+    if ( is_admin() ) {
+        return $tag;
+    }
+    // Guests don't need dashicons; Wordfence's login CSS only matters on login forms.
+    if ( ! is_user_logged_in() ) {
+        if ( 'dashicons' === $handle ) {
+            return '';
+        }
+        if ( 'wordfence-ls-login' === $handle && ! is_account_page() && ! is_checkout() ) {
+            return '';
+        }
+    }
+    // animate.css only drives scroll animations, so it can load after first paint.
+    // On the home, these stylesheets have no rules needed by the first screen.
+    if ( 'vc_animate-css' === $handle || ebc_is_home_deferred_style( $handle ) ) {
+        return preg_replace( '/media=([\'"])all\1/', 'media="print" onload="this.media=\'all\'"', $tag, 1 );
+    }
+    return $tag;
+}, 10, 2 );
+
+// Contact Form 7 loads reCAPTCHA on every page, so hold it back until a form is used.
+add_filter( 'script_loader_tag', function( $tag, $handle ) {
+    if ( is_admin() || ! in_array( $handle, array( 'google-recaptcha', 'wpcf7-recaptcha' ), true ) ) {
+        return $tag;
+    }
+    return preg_replace( '/\ssrc=/', ' data-ebc-src=', $tag, 1 );
+}, 10, 2 );
+
+add_action( 'wp_footer', function() {
+    ?>
+    <script>
+    (function() {
+        var state = 'idle', held = [];
+
+        function inject( id, next ) {
+            var tag = document.getElementById( id ), src = tag && tag.getAttribute( 'data-ebc-src' ), el;
+            if ( ! src ) { next(); return; }
+            el = document.createElement( 'script' );
+            el.src = src;
+            el.onload = el.onerror = next;
+            document.head.appendChild( el );
+        }
+
+        function load() {
+            if ( 'idle' !== state ) { return; }
+            state = 'loading';
+            inject( 'google-recaptcha-js', function() {
+                // The CF7 module initialises on DOMContentLoaded, which has already fired by now.
+                var native = document.addEventListener;
+                document.addEventListener = function( type, fn ) {
+                    if ( 'DOMContentLoaded' === type ) { fn( new Event( type ) ); return; }
+                    return native.apply( this, arguments );
+                };
+                inject( 'wpcf7-recaptcha-js', function() {
+                    delete document.addEventListener;
+                    var flush = function() {
+                        state = 'ready';
+                        held.splice( 0 ).forEach( function( form ) {
+                            if ( window.wpcf7 && wpcf7.submit ) { wpcf7.submit( form ); }
+                        } );
+                    };
+                    // api.js is only a bootstrap: grecaptcha.execute appears once ready() fires.
+                    if ( window.grecaptcha && grecaptcha.ready ) { grecaptcha.ready( flush ); } else { flush(); }
+                } );
+            } );
+        }
+
+        [ 'focusin', 'pointerdown' ].forEach( function( type ) {
+            document.addEventListener( type, function( e ) {
+                if ( e.target.closest && e.target.closest( '.wpcf7' ) ) { load(); }
+            }, { passive: true } );
+        } );
+
+        // A form sent before the token exists would be marked as spam, so hold it until ready.
+        document.addEventListener( 'submit', function( e ) {
+            if ( 'ready' === state || ! e.target.matches( 'form.wpcf7-form' ) ) { return; }
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            if ( held.indexOf( e.target ) < 0 ) { held.push( e.target ); }
+            load();
+        }, true );
+    })();
+    </script>
+    <?php
+}, 99 );
+
+function ebc_is_home_deferred_style( $handle ) {
+    if ( ! is_front_page() ) {
+        return false;
+    }
+    $handles = array(
+        'js_composer_front', 'wc-ppcp-mini-cart-buttons', 'acoplw-style', 'wcb2b_livesearch', 'wcb2b_frontend',
+        'cmplz-general', 'scalapay_custom_style', 'extensive-vc-main-style', 'extensive-vc-button', 'extensive-vc-fonts',
+    );
+    return in_array( $handle, $handles, true ) || 0 === strpos( $handle, 'trustindex-widget-css-' );
+}
+
+// The js_composer rules used by the home's first screen, since the full file is deferred above.
+add_action( 'wp_head', function() {
+    if ( is_front_page() ) {
+        echo '<style id="ebc-critical-vc">.vc_row::after,.vc_row::before{content:" ";display:table}.vc_row::after{clear:both}@media (max-width:767px){.vc_hidden-xs{display:none !important}}.vc_column_container{width:100%}.vc_row{margin-left:-15px;margin-right:-15px}.vc_col-lg-1,.vc_col-lg-10,.vc_col-lg-11,.vc_col-lg-12,.vc_col-lg-2,.vc_col-lg-3,.vc_col-lg-4,.vc_col-lg-5,.vc_col-lg-6,.vc_col-lg-7,.vc_col-lg-8,.vc_col-lg-9,.vc_col-md-1,.vc_col-md-10,.vc_col-md-11,.vc_col-md-12,.vc_col-md-2,.vc_col-md-3,.vc_col-md-4,.vc_col-md-5,.vc_col-md-6,.vc_col-md-7,.vc_col-md-8,.vc_col-md-9,.vc_col-sm-1,.vc_col-sm-10,.vc_col-sm-11,.vc_col-sm-12,.vc_col-sm-2,.vc_col-sm-3,.vc_col-sm-4,.vc_col-sm-5,.vc_col-sm-6,.vc_col-sm-7,.vc_col-sm-8,.vc_col-sm-9,.vc_col-xl-1,.vc_col-xl-10,.vc_col-xl-11,.vc_col-xl-12,.vc_col-xl-2,.vc_col-xl-3,.vc_col-xl-4,.vc_col-xl-5,.vc_col-xl-6,.vc_col-xl-7,.vc_col-xl-8,.vc_col-xl-9,.vc_col-xs-1,.vc_col-xs-10,.vc_col-xs-11,.vc_col-xs-12,.vc_col-xs-2,.vc_col-xs-3,.vc_col-xs-4,.vc_col-xs-5,.vc_col-xs-6,.vc_col-xs-7,.vc_col-xs-8,.vc_col-xs-9{box-sizing:border-box;min-height:1px;padding-left:15px;padding-right:15px;position:relative}.wpb-content-wrapper{border-width:medium;border-style:none;border-color:currentcolor;border-image:none;display:block;margin:0px;overflow:unset;padding:0px}.vc_row.vc_row-flex::after,.vc_row.vc_row-flex::before{display:none}.vc_column-inner::after,.vc_column-inner::before{content:" ";display:table}.vc_column-inner::after{clear:both}.vc_column_container{padding-left:0px;padding-right:0px}.vc_column_container > .vc_column-inner{box-sizing:border-box;padding-left:15px;padding-right:15px;width:100%}.vc_separator.vc_separator_no_text:not(.vc_sep_shadow) .vc_sep_holder_r{display:none}@media (min-width:768px) and (max-width:991px){.vc_hidden-sm{display:none !important}}@media (min-width:768px){.vc_col-sm-1,.vc_col-sm-10,.vc_col-sm-11,.vc_col-sm-12,.vc_col-sm-2,.vc_col-sm-3,.vc_col-sm-4,.vc_col-sm-5,.vc_col-sm-6,.vc_col-sm-7,.vc_col-sm-8,.vc_col-sm-9{float:left}}@media (min-width:768px){.vc_col-sm-12{width:100%}}@media (min-width:1200px) and (max-width:1399px){.vc_hidden-lg{display:none !important}}</style>';
+    }
+}, 1 );
+
+// Home: the top slider is replaced by a static image of its first slide, so the banner needs no Smart Slider code.
+add_filter( 'pre_do_shortcode_tag', function( $output, $tag, $attr ) {
+    if ( ! is_front_page() || false === strpos( $tag, 'smartslider' ) || ! is_array( $attr ) || '470' !== (string) ( $attr['slider'] ?? '' ) ) {
+        return $output;
+    }
+    $base = content_url( 'uploads/2026/09/Offerta-ultime-quantita-Vulcano-X-type' );
+    return '<a class="ebc-hero" href="https://elettrica-bike.it/prodotto/bici-elettrica-fat-bike-vulcano-x-type-250w-48v-v2-4/" style="display:block;width:100vw;margin-left:calc(50% - 50vw);margin-bottom:37px">'
+        . '<img src="' . $base . '.png" width="1774" height="887" fetchpriority="high" decoding="async" alt="Offerta ultime quantita Vulcano X-Type" style="display:block;width:100%;height:min(50vw,600px);object-fit:cover">'
+        . '</a>';
+}, 10, 3 );
+
+// Home: WoodMart product blocks are cached for 10 minutes for guests with an empty cart (about 0.5 s of PHP).
+// The theme adds scripts and styles while rendering, so the block stores them and restores them on a hit.
+function ebc_prod_cache_key( $attr ) {
+    return 'ebc_wp4_' . md5( serialize( $attr ) );
+}
+
+function ebc_prod_cache_allowed( $tag ) {
+    return 'woodmart_products' === $tag && is_front_page() && ! is_user_logged_in() && empty( $_COOKIE['woocommerce_items_in_cart'] );
+}
+
+add_filter( 'pre_do_shortcode_tag', function( $output, $tag, $attr ) {
+    if ( ! ebc_prod_cache_allowed( $tag ) ) {
+        return $output;
+    }
+    $cached = get_transient( ebc_prod_cache_key( $attr ) );
+    if ( is_array( $cached ) ) {
+        array_map( 'wp_enqueue_script', $cached['scripts'] );
+        array_map( 'wp_enqueue_style', $cached['styles'] );
+        add_action( 'wp_footer', function() {
+            if ( function_exists( 'woodmart_enqueue_inline_style' ) ) {
+                // Printed by the theme in the footer only when products were rendered in this request.
+                array_map( 'woodmart_enqueue_inline_style', array( 'woo-mod-loop-prod-hover-fade', 'woo-mod-loop-prod-hover-fade-predefined', 'mfp-popup', 'sticky-loader' ) );
+            }
+        }, 1 );
+        return $cached['html'];
+    }
+    $GLOBALS['ebc_prod_before'] = array( wp_scripts()->queue, wp_styles()->queue );
+    ob_start(); // The theme echoes some <link> tags while rendering.
+    return $output;
+}, 10, 3 );
+
+add_filter( 'do_shortcode_tag', function( $output, $tag, $attr ) {
+    if ( ebc_prod_cache_allowed( $tag ) && isset( $GLOBALS['ebc_prod_before'] ) ) {
+        $output = ob_get_clean() . $output;
+        set_transient( ebc_prod_cache_key( $attr ), array(
+            'html'    => $output,
+            'scripts' => array_values( array_diff( wp_scripts()->queue, $GLOBALS['ebc_prod_before'][0] ) ),
+            'styles'  => array_values( array_diff( wp_styles()->queue, $GLOBALS['ebc_prod_before'][1] ) ),
+        ), 10 * MINUTE_IN_SECONDS );
+        unset( $GLOBALS['ebc_prod_before'] );
+    }
+    return $output;
+}, 10, 3 );
+
+// PixelYourSite opens a PHP session on every page, and its cookie stops the SiteGround page cache.
+// Keep the session only where a visitor is already in the purchase or account flow.
+add_filter( 'pys_skip_session', function( $skip ) {
+    if ( $skip || ! function_exists( 'is_cart' ) ) {
+        return $skip;
+    }
+    return ! ( is_cart() || is_checkout() || is_account_page() );
+} );
+
+// Action Scheduler: run queued actions only from WP-Cron (SiteGround real cron every 5 minutes).
+// Its "async request" runner (a loopback HTTP call to admin-ajax) gets cut off on this host, which left
+// actions such as cartflows_ca_update_order_status_action in progress until they were marked failed.
+add_filter( 'action_scheduler_allow_async_request_runner', '__return_false' );
+
+// Speed Optimizer strips ?ver from scripts and styles, and Cloudflare and browsers keep them for a year,
+// so visitors kept running old code after plugin updates (e.g. PayPal's PAYER_CANNOT_PAY bug).
+// Add the file's modification time back, after Speed Optimizer's own filter (priority 10).
+function ebc_version_asset_url( $src ) {
+    if ( is_admin() || ! is_string( $src ) || false !== strpos( $src, '?' ) ) {
+        return $src;
+    }
+    $base = preg_replace( '~^https?:~', '', content_url( '/' ) );
+    $url  = preg_replace( '~^https?:~', '', $src );
+    if ( 0 !== strpos( $url, $base ) ) {
+        return $src;
+    }
+    $file = WP_CONTENT_DIR . '/' . rawurldecode( substr( $url, strlen( $base ) ) );
+    $time = is_file( $file ) ? filemtime( $file ) : false;
+    return $time ? $src . '?ver=' . $time : $src;
+}
+add_filter( 'style_loader_src', 'ebc_version_asset_url', PHP_INT_MAX );
+// Scripts carry Speed Optimizer's temporary "siteground-async" argument until its script_loader_tag filter
+// (priority 10) removes it, so version them in the finished tag.
+add_filter( 'script_loader_tag', function( $tag ) {
+    return preg_replace_callback( '~(<script\b[^>]*?\s(?:data-ebc-)?src=)(["\'])([^"\']+)\2~', function( $m ) {
+        return $m[1] . $m[2] . ebc_version_asset_url( $m[3] ) . $m[2];
+    }, $tag ) ?? $tag;
+}, 100 );
