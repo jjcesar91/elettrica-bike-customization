@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Elettrica Bike Customizations
  * Description: Personalizzazione sito elettrica-bike.it
- * Version: 1.7.36
+ * Version: 1.8.1
  * Author: Julio Cesar Plascencia
  */
 
@@ -396,72 +396,6 @@ add_filter( 'style_loader_tag', function( $tag, $handle ) {
     return $tag;
 }, 10, 2 );
 
-// Contact Form 7 loads reCAPTCHA on every page, so hold it back until a form is used.
-add_filter( 'script_loader_tag', function( $tag, $handle ) {
-    if ( is_admin() || ! in_array( $handle, array( 'google-recaptcha', 'wpcf7-recaptcha' ), true ) ) {
-        return $tag;
-    }
-    return preg_replace( '/\ssrc=/', ' data-ebc-src=', $tag, 1 );
-}, 10, 2 );
-
-add_action( 'wp_footer', function() {
-    ?>
-    <script>
-    (function() {
-        var state = 'idle', held = [];
-
-        function inject( id, next ) {
-            var tag = document.getElementById( id ), src = tag && tag.getAttribute( 'data-ebc-src' ), el;
-            if ( ! src ) { next(); return; }
-            el = document.createElement( 'script' );
-            el.src = src;
-            el.onload = el.onerror = next;
-            document.head.appendChild( el );
-        }
-
-        function load() {
-            if ( 'idle' !== state ) { return; }
-            state = 'loading';
-            inject( 'google-recaptcha-js', function() {
-                // The CF7 module initialises on DOMContentLoaded, which has already fired by now.
-                var native = document.addEventListener;
-                document.addEventListener = function( type, fn ) {
-                    if ( 'DOMContentLoaded' === type ) { fn( new Event( type ) ); return; }
-                    return native.apply( this, arguments );
-                };
-                inject( 'wpcf7-recaptcha-js', function() {
-                    delete document.addEventListener;
-                    var flush = function() {
-                        state = 'ready';
-                        held.splice( 0 ).forEach( function( form ) {
-                            if ( window.wpcf7 && wpcf7.submit ) { wpcf7.submit( form ); }
-                        } );
-                    };
-                    // api.js is only a bootstrap: grecaptcha.execute appears once ready() fires.
-                    if ( window.grecaptcha && grecaptcha.ready ) { grecaptcha.ready( flush ); } else { flush(); }
-                } );
-            } );
-        }
-
-        [ 'focusin', 'pointerdown' ].forEach( function( type ) {
-            document.addEventListener( type, function( e ) {
-                if ( e.target.closest && e.target.closest( '.wpcf7' ) ) { load(); }
-            }, { passive: true } );
-        } );
-
-        // A form sent before the token exists would be marked as spam, so hold it until ready.
-        document.addEventListener( 'submit', function( e ) {
-            if ( 'ready' === state || ! e.target.matches( 'form.wpcf7-form' ) ) { return; }
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            if ( held.indexOf( e.target ) < 0 ) { held.push( e.target ); }
-            load();
-        }, true );
-    })();
-    </script>
-    <?php
-}, 99 );
-
 function ebc_is_home_deferred_style( $handle ) {
     if ( ! is_front_page() ) {
         return false;
@@ -569,7 +503,175 @@ add_filter( 'style_loader_src', 'ebc_version_asset_url', PHP_INT_MAX );
 // Scripts carry Speed Optimizer's temporary "siteground-async" argument until its script_loader_tag filter
 // (priority 10) removes it, so version them in the finished tag.
 add_filter( 'script_loader_tag', function( $tag ) {
-    return preg_replace_callback( '~(<script\b[^>]*?\s(?:data-ebc-)?src=)(["\'])([^"\']+)\2~', function( $m ) {
+    return preg_replace_callback( '~(<script\b[^>]*?\ssrc=)(["\'])([^"\']+)\2~', function( $m ) {
         return $m[1] . $m[2] . ebc_version_asset_url( $m[3] ) . $m[2];
     }, $tag ) ?? $tag;
 }, 100 );
+
+// Cloudflare Turnstile on the customer login, registration and lost password forms, and on wp-login.php.
+// It uses the keys saved in Contatto > Integrazione > Turnstile (Contact Form 7) and does nothing without them.
+// The checkout is left out on purpose, apart from its "already a customer" login form.
+// Locked out? Add define( 'EBC_TURNSTILE_OFF', true ); to wp-config.php.
+function ebc_turnstile_keys() {
+    if ( ! class_exists( 'WPCF7_Turnstile' ) || ( defined( 'EBC_TURNSTILE_OFF' ) && EBC_TURNSTILE_OFF ) ) {
+        return null;
+    }
+    $service = WPCF7_Turnstile::get_instance();
+    if ( ! $service->is_active() ) {
+        return null;
+    }
+    $sitekey = $service->get_sitekey();
+    return array( $sitekey, $service->get_secret( $sitekey ) );
+}
+
+// Returns an error message, or '' when the visitor may continue. Tokens work once, so check once per request.
+function ebc_turnstile_error() {
+    static $result = null;
+    if ( null !== $result ) {
+        return $result;
+    }
+    $result = '';
+    $keys   = ebc_turnstile_keys();
+    if ( ! $keys ) {
+        return $result;
+    }
+    $message = 'Verifica di sicurezza non riuscita. Ricarica la pagina e riprova.';
+    $token   = isset( $_POST['ebc_turnstile'] ) && is_string( $_POST['ebc_turnstile'] ) ? wp_unslash( $_POST['ebc_turnstile'] ) : '';
+    if ( '' === $token || strlen( $token ) > 2048 ) {
+        return $result = $message;
+    }
+    $response = wp_remote_post( 'https://challenges.cloudflare.com/turnstile/v0/siteverify', array(
+        'timeout' => 8,
+        'body'    => array( 'secret' => $keys[1], 'response' => $token ),
+    ) );
+    $data = is_wp_error( $response ) ? null : json_decode( wp_remote_retrieve_body( $response ), true );
+    if ( ! empty( $data['success'] ) ) {
+        return $result;
+    }
+    // A Cloudflare outage or a wrong secret must not lock customers out.
+    $codes = isset( $data['error-codes'] ) ? (array) $data['error-codes'] : array( 'no-answer' );
+    if ( array_intersect( $codes, array( 'no-answer', 'internal-error', 'missing-input-secret', 'invalid-input-secret' ) ) ) {
+        error_log( 'ebc turnstile skipped: ' . implode( ',', $codes ) );
+        return $result;
+    }
+    return $result = $message;
+}
+
+function ebc_turnstile_check( $errors ) {
+    $message = ebc_turnstile_error();
+    if ( $message && is_wp_error( $errors ) ) {
+        $errors->add( 'ebc_turnstile', $message );
+    }
+    return $errors;
+}
+add_filter( 'woocommerce_process_login_errors', 'ebc_turnstile_check' );
+add_filter( 'woocommerce_process_registration_errors', 'ebc_turnstile_check' );
+add_action( 'lostpassword_post', function( $errors ) {
+    // Not for resets sent by an administrator from the users screen.
+    if ( isset( $_POST['wc_reset_password'] ) || 'wp-login.php' === $GLOBALS['pagenow'] ) {
+        ebc_turnstile_check( $errors );
+    }
+} );
+// wp-login.php only: XML-RPC, REST and the WooCommerce form go through other checks.
+add_filter( 'authenticate', function( $user ) {
+    if ( 'wp-login.php' !== $GLOBALS['pagenow'] || ! isset( $_POST['log'], $_POST['pwd'] ) ) {
+        return $user;
+    }
+    $message = ebc_turnstile_error();
+    return $message ? new WP_Error( 'ebc_turnstile', $message ) : $user;
+}, 99 );
+
+// Contact Form 7 loads Turnstile on every page: the script below loads it when a form is first used.
+add_action( 'wp_enqueue_scripts', function() {
+    wp_dequeue_script( 'cloudflare-turnstile' );
+}, 20 );
+
+add_action( 'wp_footer', 'ebc_turnstile_script', 20 );
+add_action( 'login_footer', 'ebc_turnstile_script', 20 );
+function ebc_turnstile_script() {
+    $keys = ebc_turnstile_keys();
+    if ( ! $keys ) {
+        return;
+    }
+    ?>
+    <script id="ebc-turnstile">
+    (function() {
+        var key = <?php echo wp_json_encode( $keys[0] ); ?>, loading;
+        var OWN = 'form.woocommerce-form-login, form.woocommerce-form-register, form.woocommerce-ResetPassword, #loginform, #lostpasswordform';
+
+        function load() {
+            return loading || (loading = new Promise(function(resolve, reject) {
+                window.ebcTurnstileReady = function() { resolve(window.turnstile); };
+                var s = document.createElement('script');
+                s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=ebcTurnstileReady';
+                s.onerror = function() { loading = null; reject(); };
+                document.head.appendChild(s);
+            }));
+        }
+        function ownForm(el) {
+            var form = el && el.closest ? el.closest(OWN) : null;
+            // The "choose a new password" form is already protected by the emailed link.
+            return form && !form.querySelector('[name="password_1"]') ? form : null;
+        }
+        function widget(form) {
+            var box = form.querySelector('.ebc-turnstile');
+            if (box) { return; }
+            box = document.createElement('div');
+            box.className = 'ebc-turnstile';
+            // The widget needs 300px and wp-login.php forms are 272px wide inside.
+            box.style.margin = form.id === 'loginform' || form.id === 'lostpasswordform' ? '0 -14px 15px' : '0 0 15px';
+            var button = form.querySelector('[type="submit"]');
+            var row = button && button.closest('p, .form-row');
+            if (row && row !== form) { row.parentNode.insertBefore(box, row); } else { form.appendChild(box); }
+            load().then(function(t) {
+                t.render(box, {
+                    sitekey: key,
+                    size: 'flexible',
+                    'response-field-name': 'ebc_turnstile',
+                    callback: function() {
+                        if (form.ebcWaiting) {
+                            var b = form.ebcWaiting;
+                            form.ebcWaiting = null;
+                            form.requestSubmit(b);
+                        }
+                    },
+                    'error-callback': function() { release(form); }
+                });
+            }).catch(function() { box.remove(); });
+        }
+        // The check can't be completed in this browser: submit anyway so the server shows its message.
+        function release(form) {
+            var b = form.ebcWaiting;
+            form.ebcWaiting = null;
+            if (b) { form.ebcBlocked = true; form.requestSubmit(b); }
+        }
+        function start(e) {
+            var form = ownForm(e.target);
+            if (form) { widget(form); }
+            else if (e.target.closest && e.target.closest('.wpcf7')) { load().catch(function() {}); }
+        }
+        document.addEventListener('focusin', start);
+        document.addEventListener('pointerdown', start);
+
+        // Submitted before the check finished (e.g. saved password): wait for it, then submit.
+        document.addEventListener('submit', function(e) {
+            var form = ownForm(e.target);
+            if (!form || !form.requestSubmit) { return; }
+            var token = form.querySelector('[name="ebc_turnstile"]');
+            if (token && token.value) { return; }
+            if (form.ebcBlocked) { return; }
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            form.ebcWaiting = e.submitter || form.querySelector('[type="submit"]');
+            widget(form);
+            load().catch(function() { release(form); });
+        }, true);
+
+        document.addEventListener('wpcf7submit', function(e) {
+            var box = e.target.querySelector('.cf-turnstile');
+            if (box && window.turnstile) { turnstile.reset(box); }
+        });
+    })();
+    </script>
+    <?php
+}
